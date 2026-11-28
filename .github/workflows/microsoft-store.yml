@@ -1,0 +1,124 @@
+name: Microsoft Store
+
+# The source of truth for .github/workflows/microsoft-store.yml in the PUBLIC repo
+# runhq-io/runhq-desktop-releases (free runners). scripts/deploy-microsoft-store.sh
+# syncs it there and dispatches it; nothing else runs it. Manual dispatch only: no
+# push, PR, tag, release or schedule trigger.
+#
+# One Windows job builds ONLY the Microsoft Store packages: electron-builder's appx
+# target for x64 and arm64 (RunHQ-Store-<version>-<arch>.msix, unsigned; the Store
+# signs them). No tests, no lint, no matrix, no NSIS/mac/linux. It checks each package
+# carries the Partner Center identity, architecture and version, then keeps them as the
+# run's artifact "RunHQ-Store-<version>-msix" (90 days) to upload in Partner Center.
+#
+# Submitting through the Partner Center submission API (Store ID 9P1R9ZT6JCM9) needs a
+# first submission made by hand, then an Entra ID app with the Manager role in Partner
+# Center: secrets MS_TENANT_ID, MS_CLIENT_ID, MS_CLIENT_SECRET. Not wired yet
+# (docs/desktop-microsoft-store.md).
+
+run-name: Microsoft Store v${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Package version x.y.z (becomes x.y.z.0); higher than any version already submitted'
+        required: true
+      source_ref:
+        description: 'Private source commit to build'
+        required: true
+
+# One Store build at a time; a newer dispatch replaces a queued or running one.
+concurrency:
+  group: microsoft-store
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  msix:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Inputs
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must be x.y.z, got '$VERSION'"; exit 1; }
+          [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::source_ref must be a full source commit, got '$SOURCE_REF'"; exit 1; }
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ vars.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Build
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          # The same app code as the release's Windows build; inside the Store package
+          # the self-updater stays off (process.windowsStore, src/main/updater.ts).
+          RUNHQ_UPDATE_PUBLIC_KEY: ${{ vars.RUNHQ_UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          pnpm --filter "@runhq/desktop^..." build
+          cp apps/desktop/ci/client.env.production client/.env.production
+          tmp=$(mktemp)
+          jq --arg v "$VERSION" '.version = $v' apps/desktop/package.json > "$tmp"
+          mv "$tmp" apps/desktop/package.json
+          RUNHQ_CONSOLE_URL=https://console.runhq.io RUNHQ_WEB_APP_URL=https://app.runhq.io pnpm --filter @runhq/desktop build
+
+      - name: Package (appx only, x64 + arm64)
+        shell: bash
+        working-directory: apps/desktop
+        run: npx electron-builder --win appx --x64 --arm64 --publish never
+
+      - name: Check the packages
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $lines = @("## Microsoft Store packages v$env:VERSION", '', '| File | Identity | Publisher | Version | Arch | Size |', '|---|---|---|---|---|---|')
+          foreach ($arch in 'x64', 'arm64') {
+            $file = Get-Item "apps/desktop/release/RunHQ-Store-$env:VERSION-$arch.msix"
+            $zip = [IO.Compression.ZipFile]::OpenRead($file.FullName)
+            try {
+              $reader = New-Object IO.StreamReader($zip.GetEntry('AppxManifest.xml').Open())
+              [xml]$manifest = $reader.ReadToEnd()
+              $reader.Dispose()
+            } finally { $zip.Dispose() }
+            $id = $manifest.Package.Identity
+            # A Partner Center publisher is CN=<GUID>, never the nil GUID of the old placeholder.
+            if ($id.Publisher -notmatch '^CN=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$' -or [guid]$Matches[1] -eq [guid]::Empty) {
+              throw "$($file.Name): Publisher '$($id.Publisher)' is not a Partner Center publisher (apps/desktop/electron-builder.yml appx)."
+            }
+            if ($id.Version -ne "$env:VERSION.0") { throw "$($file.Name): version $($id.Version), expected $env:VERSION.0" }
+            if ($id.ProcessorArchitecture -ne $arch) { throw "$($file.Name): architecture $($id.ProcessorArchitecture), expected $arch" }
+            $lines += "| $($file.Name) | $($id.Name) | $($id.Publisher) | $($id.Version) | $($id.ProcessorArchitecture) | $([math]::Round($file.Length / 1MB, 1)) MB |"
+          }
+          $lines -join "`n" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          $lines -join "`n"
+
+      - name: Keep the packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: RunHQ-Store-${{ inputs.version }}-msix
+          path: apps/desktop/release/RunHQ-Store-${{ inputs.version }}-*.msix
+          if-no-files-found: error
+          retention-days: 90
