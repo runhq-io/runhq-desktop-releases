@@ -12,7 +12,7 @@ name: Desktop Release
 #   build (matrix)  -> each OS's installers + electron-updater feed files, uploaded to the draft
 #   sign-and-publish-> a manifest of every artifact's SHA-512, signed with our Ed25519 update key,
 #                      uploaded; then the draft is published. Only if all 3 builds passed.
-#   store-certification -> the Windows build's Microsoft Store package (RunHQ-Store-<v>.msix,
+#   store-certification -> the Windows build's Microsoft Store package (RunHQ-Store-<v>-x64.msix,
 #                      built beside the NSIS installer) through the Windows App Certification
 #                      Kit, and a check that it carries the Partner Center identity, not the
 #                      placeholder. Nothing waits on it: a failure leaves the direct downloads released
