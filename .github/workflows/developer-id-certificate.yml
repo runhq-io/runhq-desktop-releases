@@ -1,0 +1,73 @@
+name: Developer ID certificate
+
+# The source of truth for .github/workflows/developer-id-certificate.yml in the PUBLIC repo
+# runhq-io/runhq-desktop-releases. scripts/setup-developer-id.sh syncs it there and
+# dispatches it, and nothing else runs it: manual dispatch only.
+#
+# One Linux job: asks the App Store Connect API for a "Developer ID Application" certificate
+# for the certificate signing request it is given (scripts/developer-id-certificate.mjs) and
+# keeps the certificate (public, DER) as an artifact for a day. The request's private key never
+# comes here: the machine that made the request joins it with the certificate into the .p12
+# the desktop release signs with (secrets CSC_LINK / CSC_KEY_PASSWORD, docs/desktop-release-signing.md).
+#
+# Secrets: ASC_ISSUER_ID, ASC_KEY_ID, ASC_PRIVATE_KEY (the App Store Connect API key).
+
+run-name: Developer ID certificate
+
+on:
+  workflow_dispatch:
+    inputs:
+      csr:
+        description: 'Certificate signing request (PEM, base64 encoded on one line)'
+        required: true
+      tools_ref:
+        description: 'Private source commit to read scripts/developer-id-certificate.mjs from'
+        required: true
+
+permissions: {}
+
+jobs:
+  issue:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Inputs
+        env:
+          TOOLS_REF: ${{ inputs.tools_ref }}
+          CSR_B64: ${{ inputs.csr }}
+        run: |
+          [[ "$TOOLS_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::tools_ref must be a full source commit, got '$TOOLS_REF'"; exit 1; }
+          printf '%s' "$CSR_B64" | base64 --decode > "$RUNNER_TEMP/request.csr"
+          openssl req -in "$RUNNER_TEMP/request.csr" -noout -verify -subject
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ vars.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.tools_ref }}
+          persist-credentials: false
+          sparse-checkout: apps/desktop/scripts
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      # The API key is in scope for this one step only, which runs our own script on
+      # Node built-ins: nothing is installed, no third-party code runs beside the key.
+      - name: Issue the certificate
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: node apps/desktop/scripts/developer-id-certificate.mjs --csr "$RUNNER_TEMP/request.csr" --out "$RUNNER_TEMP/developer-id.cer"
+
+      - name: Show it
+        run: openssl x509 -inform der -in "$RUNNER_TEMP/developer-id.cer" -noout -subject -issuer -enddate
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: developer-id-certificate
+          path: ${{ runner.temp }}/developer-id.cer
+          if-no-files-found: error
+          retention-days: 1
