@@ -32,7 +32,7 @@ on:
         required: false
         default: ''
       build_ref:
-        description: 'Private source commit release v<version> was built from (only used when package_run is blank)'
+        description: 'Private source commit to build: the one release v<version> was built from, or a store-only build (deploy-mac-app-store.sh --build-ref). Only used when package_run is blank'
         required: false
         default: ''
       tools_ref:
@@ -99,11 +99,15 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      # The UI compiled for this build: RUNHQ_MAC_APP_STORE=true makes the store
+      # build's differences (no purchases, sign-in optional) compile-time constants,
+      # so what it leaves out is not in the package at all (packages/ui/src/platform/
+      # macAppStore.ts). build.mjs --mas refuses a UI compiled any other way.
       - name: Build workspace packages and the bundled UI
         run: |
           pnpm --filter "@runhq/desktop^..." build
           cp apps/desktop/ci/client.env.production client/.env.production
-          pnpm --filter @runhq/server-web build
+          RUNHQ_MAC_APP_STORE=true pnpm --filter @runhq/server-web build
 
       - name: Set app version
         env:
@@ -126,8 +130,7 @@ jobs:
           set -euo pipefail
           # The app code without the self-updater (the build checks it is gone).
           RUNHQ_CONSOLE_URL=https://console.runhq.io RUNHQ_WEB_APP_URL=https://app.runhq.io node scripts/build.mjs --mas
-          # The native addons: StoreKit's storefront country (the US-only "Manage plan
-          # on runhq.io" link) and sign-in in an ASWebAuthenticationSession.
+          # The native addon: sign-in in an ASWebAuthenticationSession.
           node scripts/build-native.mjs
           profile="$RUNNER_TEMP/runhq-mas.provisionprofile"
           printf '%s' "$MAS_PROVISIONING_PROFILE" | base64 --decode > "$profile"
@@ -158,13 +161,14 @@ jobs:
           done
           test -f "$app/Contents/embedded.provisionprofile"
           test ! -e "$app/Contents/Resources/app-update.yml"
-          # Both addons, universal, signed with the app. Without webauth.node the
-          # build cannot sign in through the system sheet at all (src/main/webAuth.ts).
-          for name in storefront webauth; do
-            addon="$app/Contents/Resources/app.asar.unpacked/dist/native/$name.node"
-            test "$(lipo -archs "$addon")" = "x86_64 arm64"
-            codesign --verify --strict "$addon"
-          done
+          # The addon, universal, signed with the app. Without webauth.node the build
+          # cannot sign in through the system sheet at all (src/main/webAuth.ts).
+          # No StoreKit: the build reads no storefront and is the same in every country.
+          native="$app/Contents/Resources/app.asar.unpacked/dist/native"
+          test "$(ls "$native")" = "webauth.node"
+          test "$(lipo -archs "$native/webauth.node")" = "x86_64 arm64"
+          codesign --verify --strict "$native/webauth.node"
+          if otool -L "$native/webauth.node" | grep -q StoreKit; then echo "webauth.node links StoreKit"; exit 1; fi
           # The sign-in addon links AuthenticationServices (ASWebAuthenticationSession).
           grep -q '/AuthenticationServices.framework/' <<<"$(otool -L "$app/Contents/Resources/app.asar.unpacked/dist/native/webauth.node")"
 
