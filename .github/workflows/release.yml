@@ -91,6 +91,11 @@ jobs:
           - os: windows-latest
             target: --win
     runs-on: ${{ matrix.os }}
+    # A cap on billed minutes (GitHub's default is 360). The macOS leg is the long
+    # one: build, notarize the app, then notarize the dmg (notarytool --wait, itself
+    # capped at 45m) and staple; v0.2.81 took 8½ minutes, Apple can be much slower.
+    # Linux and Windows take under 5.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
