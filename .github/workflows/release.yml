@@ -84,13 +84,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # rerun_os: the runner a re-run of this leg uses (attempt 2 on). GitHub's
+          # hosted macOS arm64 pool runs out of capacity and drops a job it can't place
+          # in 15 minutes ("The job was not acquired by Runner of type hosted even after
+          # multiple attempts", with GitHub's own notice "Due to capacity constraints,
+          # jobs targeting macOS arm64 runners may experience longer queue times").
+          # Desktop Release run 49583672138 (2026-12-15) lost all 3 attempts that way;
+          # scripts/lib/release-repo.sh re-runs such jobs, and a re-run on the same pool
+          # waits in the same queue. The Intel pool is separate hardware, same macOS
+          # release; the universal build does not depend on the host's architecture
+          # (the app has no native modules: electron-builder merges the x64 and arm64
+          # Electron builds, both downloaded).
           - os: macos-latest
+            rerun_os: macos-26-intel
             target: --mac --universal
           - os: ubuntu-22.04
             target: --linux
           - os: windows-latest
             target: --win
-    runs-on: ${{ matrix.os }}
+    name: build (${{ github.run_attempt != '1' && matrix.rerun_os || matrix.os }}, ${{ matrix.target }})
+    runs-on: ${{ github.run_attempt != '1' && matrix.rerun_os || matrix.os }}
     # A cap on billed minutes (GitHub's default is 360). The macOS leg is the long
     # one: build, notarize the app, then notarize the dmg (notarytool --wait, itself
     # capped at 45m) and staple; v0.2.81 took 8½ minutes, Apple can be much slower.
