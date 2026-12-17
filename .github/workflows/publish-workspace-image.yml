@@ -1,0 +1,182 @@
+name: Publish Workspace Image
+
+# The source of truth for .github/workflows/publish-workspace-image.yml in the
+# PUBLIC repo runhq-io/runhq-desktop-releases: scripts/publish-workspace-image.sh
+# syncs it there from the commit it publishes, then starts it.
+#
+# Why a public repo: GitHub Actions is free there, while every job in the
+# private source repo stops whenever the org's Actions billing does (the
+# 2026-12-16 production deploy shipped everything but this image because GitHub
+# refused to start the job). The private source only ever lives in the
+# ephemeral runner; nothing of it is committed to the public repo. What the
+# public can see is this file and the build logs, which show server/Dockerfile's
+# steps — the same steps anyone can read from the public image itself.
+#
+# What it publishes: the workspace image for computers people bring themselves
+# (BYOD), where any computer can pull it: ghcr.io/runhq-io/workspace. It is the
+# SAME image Fly machines run (server/Dockerfile, the same commit), but Fly's
+# copy lives in registry.fly.io, which only our Fly organization can pull, and
+# Fly's builder makes amd64 only. Each architecture builds on its own native
+# runner (free arm64 runners are a public-repo feature; under QEMU emulation
+# the arm64 build took ~25 minutes), each pushes by digest, and `publish`
+# joins them into one multi-arch :<sha> and :latest — only when both built.
+#
+# Nothing secret is built in: the image is the server's compiled code, its
+# dependencies and OS packages. Secrets reach a workspace at runtime only.
+# Keep it that way: never add a build arg, COPY or secret that carries one,
+# and never print the environment in a step here — these logs are public.
+#
+# Secrets: SOURCE_DEPLOY_KEY (read-only deploy key of the private source, shared
+# with the desktop release). Variables: SOURCE_REPO (owner/name of the private
+# source). The ghcr.io/runhq-io/workspace package must give this repository
+# Write access (package settings › Manage Actions access), or the push is
+# refused with 403.
+
+# The commit in the run's title: scripts/publish-workspace-image.sh finds the run
+# it started by it.
+run-name: Publish Workspace Image ${{ inputs.source_ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Full 40-character commit of the private source to publish'
+        type: string
+        required: true
+      push:
+        description: 'Push to ghcr.io/runhq-io/workspace (off: build both architectures and push nothing — a check)'
+        type: boolean
+        required: false
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: publish-workspace-image
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/runhq-io/workspace
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # Only a full commit id: a branch or short sha would publish something other
+      # than what was deployed, and the run title would no longer name it.
+      - name: Check the commit
+        env:
+          REF: ${{ inputs.source_ref }}
+        run: |
+          if ! [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=source_ref::needs the full 40-character commit id (got '$REF')"
+            exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ vars.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+
+      # Same version label the Fly deploy bakes in, so a BYOD workspace reports
+      # the same build as a Fly machine on that commit.
+      - name: Write build version
+        env:
+          REF: ${{ inputs.source_ref }}
+        run: echo "${REF:0:7}" > .build-version
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - if: inputs.push
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: server/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.title=RunHQ workspace
+            org.opencontainers.image.description=A RunHQ workspace, for running on your own computer
+            org.opencontainers.image.revision=${{ inputs.source_ref }}
+          # Pushed untagged, by digest: the tags go on only in `publish`, once
+          # both architectures exist, so :latest is never one arch alone.
+          outputs: ${{ inputs.push && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=workspace-image-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=workspace-image-${{ matrix.arch }}
+
+      - if: inputs.push
+        name: Record the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error ::no image digest from the build (got '$DIGEST')"; exit 1; }
+          mkdir -p digests && echo "$DIGEST" > "digests/${{ matrix.arch }}"
+
+      - if: inputs.push
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: publish :<sha> and :latest (amd64 + arm64)
+    needs: build
+    if: inputs.push
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag both architectures as one image
+        env:
+          REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          tag="$IMAGE:${REF:0:7}"
+          docker buildx imagetools create -t "$tag" -t "$IMAGE:latest" \
+            "$IMAGE@$(cat digests/amd64)" "$IMAGE@$(cat digests/arm64)"
+          # What a pull resolves: both architectures under the new tag.
+          platforms=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' \
+            | jq -r '[.manifests[].platform | select(.os == "linux") | .architecture] | sort | join(",")')
+          if [ "$platforms" != "amd64,arm64" ]; then
+            echo "::error ::$tag has platforms '$platforms', expected amd64,arm64"
+            exit 1
+          fi
+          echo "Published $tag and $IMAGE:latest (linux/amd64 + linux/arm64)"
