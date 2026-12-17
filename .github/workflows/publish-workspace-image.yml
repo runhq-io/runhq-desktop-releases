@@ -122,8 +122,12 @@ jobs:
           # Pushed untagged, by digest: the tags go on only in `publish`, once
           # both architectures exist, so :latest is never one arch alone.
           outputs: ${{ inputs.push && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=cacheonly' }}
-          cache-from: type=gha,scope=workspace-image-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=workspace-image-${{ matrix.arch }}
+          # No layer cache, on purpose. A cache here would be the public repo's
+          # Actions cache, which any workflow run in this repo can restore —
+          # including one a pull request brings with its own workflow file. The
+          # builder stage COPYs server/ and packages/ (the private TypeScript
+          # source); only its compiled dist/ reaches the public image. A cold
+          # build takes ~5 minutes on these runners (run 50039625303).
 
       - if: inputs.push
         name: Record the digest
