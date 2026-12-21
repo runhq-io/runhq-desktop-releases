@@ -5,9 +5,9 @@ name: Publish Workspace Image
 # syncs it there from the commit it publishes, then starts it.
 #
 # Why a public repo: GitHub Actions is free there, while every job in the
-# private source repo stops whenever the org's Actions billing does (the
-# 2026-12-16 production deploy shipped everything but this image because GitHub
-# refused to start the job). The private source only ever lives in the
+# private source repo stops whenever the org's Actions billing does (a
+# deploy once shipped everything but this image because GitHub refused to
+# start the job). The private source only ever lives in the
 # ephemeral runner; nothing of it is committed to the public repo. What the
 # public can see is this file and the build logs, which show server/Dockerfile's
 # steps — the same steps anyone can read from the public image itself.
