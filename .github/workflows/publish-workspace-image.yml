@@ -171,13 +171,32 @@ jobs:
       - name: Tag both architectures as one image
         env:
           REF: ${{ inputs.source_ref }}
+          STALL_LIMIT_S: 60
         run: |
           set -euo pipefail
+          # buildx waits for a registry's response without any limit: one answer
+          # ghcr.io never sent hung this step, normally 5 seconds, until the job's
+          # limit cancelled it (run 51693110347, 2026-12-25). So each call gets a
+          # limit, and one that stalls is made again: tagging the same digests
+          # twice changes nothing. A call the registry refused fails at once.
+          registry() {
+            local attempt status
+            for attempt in 1 2 3; do
+              status=0
+              timeout -k 10 "$STALL_LIMIT_S" docker buildx imagetools "$@" || status=$?
+              case "$status" in
+                124 | 137) echo "::warning ::imagetools $1: no answer from ghcr.io in ${STALL_LIMIT_S}s (attempt $attempt of 3)" >&2 ;;
+                *) return "$status" ;;
+              esac
+            done
+            echo "::error ::imagetools $1: ghcr.io did not answer on any of 3 attempts" >&2
+            return 1
+          }
           tag="$IMAGE:${REF:0:7}"
-          docker buildx imagetools create -t "$tag" -t "$IMAGE:latest" \
+          registry create -t "$tag" -t "$IMAGE:latest" \
             "$IMAGE@$(cat digests/amd64)" "$IMAGE@$(cat digests/arm64)"
           # What a pull resolves: both architectures under the new tag.
-          platforms=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' \
+          platforms=$(registry inspect "$tag" --format '{{json .Manifest}}' \
             | jq -r '[.manifests[].platform | select(.os == "linux") | .architecture] | sort | join(",")')
           if [ "$platforms" != "amd64,arm64" ]; then
             echo "::error ::$tag has platforms '$platforms', expected amd64,arm64"
